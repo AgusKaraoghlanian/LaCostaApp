@@ -2,9 +2,10 @@
 // en su localidad, saltear los que ya están en la base, mostrar qué haría y crear los
 // borradores (SIN_CONFIRMAR, sin publicar).
 //
-// Un "lugar" es { idFuente, nombre, lat, lon, categoria, motivo, ficha }:
+// Un "lugar" es { idFuente, nombre, lat, lon, localidad, categoria, motivo, ficha }:
 //   idFuente: texto que va en la referencia de verificación y reconoce al lugar si se vuelve a
 //             importar (ej. "OpenStreetMap node/123 ").
+//   lat, lon: la ubicación. Si la fuente no la trae (el directorio en PDF), va localidad (el nombre).
 //   categoria: la clave (restaurantes, bares...). motivo: por qué se descarta (null = se carga).
 //   ficha: direccion, telefono, web, instagram, facebook, prestaciones, referenciaVerificacion.
 import { prisma } from "../../src/config/prisma.js";
@@ -41,7 +42,19 @@ const RUBRO = new RegExp(
     ")\\b",
   "g",
 );
-const nucleo = (nombre) => claveDeTexto(nombre).replace(/[^a-z0-9 ]/g, " ").replace(RUBRO, " ").replace(/\s+/g, " ").trim();
+// Ni el nombre de la localidad: "Panadería San Bernardo" y "Churros San Bernardo" son distintos.
+const LOCALIDAD = new RegExp(
+  "\\b(" +
+    [
+      "san clemente( del tuyu)?", "las toninas", "costa chica", "santa teresita", "mar del tuyu", "costa del este",
+      "aguas verdes", "(la )?lucila del mar", "costa azul", "san bernardo( del tuyu)?", "mar de ajo", "nueva atlantis",
+      "punta medanos", "costa esmeralda", "(del )?tuyu",
+    ].join("|") +
+    ")\\b",
+  "g",
+);
+const nucleo = (nombre) =>
+  claveDeTexto(nombre).replace(/[^a-z0-9 ]/g, " ").replace(LOCALIDAD, " ").replace(RUBRO, " ").replace(/\s+/g, " ").trim();
 
 const mismoNombre = (a, b) => {
   if (claveDeTexto(a) === claveDeTexto(b)) return true;
@@ -62,11 +75,22 @@ const ubicacionDe = (referencia) => {
   return m ? [Number(m[1]), Number(m[2])] : null;
 };
 
-// Cerca (menos de 120 m) y con alguna palabra en común, o mismo nombre en la localidad.
+// "Av. San Martín 243" → "av san martin 243". Solo sirve si tiene número.
+const claveDireccion = (direccion) => {
+  const clave = claveDeTexto(direccion || "").replace(/[^a-z0-9]+/g, " ").trim();
+  return /\d/.test(clave) ? clave : "";
+};
+
+// Mismo nombre en la localidad, o cerca (menos de 120 m) o en la misma dirección y con alguna
+// palabra en común.
 const esElMismo = (existente, lugar, localidadId) => {
+  if (existente.localidadId !== localidadId && !existente.ubicacion) return false;
   if (existente.localidadId === localidadId && mismoNombre(existente.nombre, lugar.nombre)) return true;
+  if (!algunaPalabra(existente.nombre, lugar.nombre)) return false;
   const donde = existente.ubicacion;
-  return Boolean(donde && km(donde[0], donde[1], lugar.lat, lugar.lon) < 0.12 && algunaPalabra(existente.nombre, lugar.nombre));
+  if (donde && lugar.lat != null && km(donde[0], donde[1], lugar.lat, lugar.lon) < 0.12) return true;
+  const direccion = claveDireccion(lugar.ficha?.direccion);
+  return Boolean(direccion && existente.localidadId === localidadId && claveDireccion(existente.direccion) === direccion);
 };
 
 const contar = (lista, clave) => lista.reduce((acc, x) => ({ ...acc, [clave(x)]: (acc[clave(x)] || 0) + 1 }), {});
@@ -79,7 +103,7 @@ export const cargarLugares = async ({ fuente, lugares, opciones }) => {
   const [localidades, categorias, negocios] = await Promise.all([
     prisma.localidad.findMany(),
     prisma.categoria.findMany(),
-    prisma.negocio.findMany({ select: { id: true, nombre: true, localidadId: true, referenciaVerificacion: true } }),
+    prisma.negocio.findMany({ select: { id: true, nombre: true, localidadId: true, direccion: true, referenciaVerificacion: true } }),
   ]);
   const localidadPorNombre = new Map(localidades.map((l) => [claveDeTexto(l.nombre), l]));
   const categoriaPorClave = new Map(categorias.map((c) => [c.clave, c]));
@@ -90,7 +114,7 @@ export const cargarLugares = async ({ fuente, lugares, opciones }) => {
   const nuevos = [];
   for (const lugar of lugares) {
     if (lugar.motivo) { descartes.push(lugar.motivo); continue; }
-    const nombreLocalidad = localidadDe(lugar.lat, lugar.lon);
+    const nombreLocalidad = lugar.lat != null ? localidadDe(lugar.lat, lugar.lon) : lugar.localidad;
     if (!nombreLocalidad) { descartes.push("fuera del Partido"); continue; }
     const localidad = localidadPorNombre.get(claveDeTexto(nombreLocalidad));
     if (!localidad) { descartes.push(`localidad ${nombreLocalidad} no está en la base`); continue; }
@@ -115,7 +139,8 @@ export const cargarLugares = async ({ fuente, lugares, opciones }) => {
       localidad: localidad.nombre,
       categoria: lugar.categoria,
       categoriaId: categoria.id,
-      ubicacion: [lugar.lat, lugar.lon],
+      ubicacion: lugar.lat != null ? [lugar.lat, lugar.lon] : null,
+      direccion: lugar.ficha.direccion,
       ficha: lugar.ficha,
     });
   }
@@ -149,11 +174,14 @@ export const cargarLugares = async ({ fuente, lugares, opciones }) => {
       estadoComercial: "SIN_CONFIRMAR",
       direccion: (n.ficha.direccion || "").slice(0, 250),
       telefono: (n.ficha.telefono || "").slice(0, 80),
-      referenciaVerificacion: `${n.ficha.referenciaVerificacion} Ubicación: ${n.ubicacion[0]}, ${n.ubicacion[1]}.`.slice(0, 1500),
+      referenciaVerificacion: (n.ubicacion
+        ? `${n.ficha.referenciaVerificacion} Ubicación: ${n.ubicacion[0]}, ${n.ubicacion[1]}.`
+        : n.ficha.referenciaVerificacion
+      ).slice(0, 1500),
     };
     let validado = crearNegocioSchema.validate(datos);
     // Un link mal cargado en la fuente no frena la ficha: se saca y se prueba de nuevo.
-    if (validado.error) validado = crearNegocioSchema.validate({ ...datos, web: "", instagram: "", facebook: "" });
+    if (validado.error) validado = crearNegocioSchema.validate({ ...datos, web: "", instagram: "", facebook: "", whatsapp: "" });
     if (validado.error) { fallidos.push(`${n.nombre}: ${validado.error.message}`); continue; }
     try {
       const negocio = await negocioService.crearNegocio(admin.id, validado.value);
